@@ -3,12 +3,16 @@
  * https://developers.cloudflare.com/workers/wrangler/configuration/
  */
 {
-	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "sharpays-fabulous-colab-mcp",
-	"main": "src/index.ts",
-	"compatibility_date": "2026-07-02",
-	"compatibility_flags": ["nodejs_compat"],
-	"observability": {
-		"enabled": true,
-	},
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sharpays-fabulous-colab-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-02",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "COLAB_QUOTA_PROJECT": "high-current-516422-p9",
+    "GOOGLE_CLIENT_ID": "717390089287-osoh8h1mp0ndp8ao2kno22pa6qeme0cr.apps.googleusercontent.com"
+  },
+  "observability": {
+    "enabled": true
+  }
 }
