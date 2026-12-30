@@ -3,37 +3,25 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 
 interface Env {
-  GOOGLE_CLIENT_ID?: string;
-  GOOGLE_CLIENT_SECRET?: string;
-  GOOGLE_REFRESH_TOKEN?: string;
-  GOOGLE_REFRESH_TOKEN_2?: string;
-  COLAB_QUOTA_PROJECT?: string;
+  GOOGLE_CLIENT_ID: string;
+  GOOGLE_CLIENT_SECRET: string;
+  GOOGLE_REFRESH_TOKEN: string;
+  COLAB_QUOTA_PROJECT: string;
+  ICON_URL?: string;
 }
 
-type AccountKey = "primary" | "backup";
-
+const SERVER_DISPLAY_NAME = "Sharpay's Fabulous Colab MCP";
 const COLAB_MCP_URL = "https://colaboratory.googleapis.com/mcp";
 const COLAB_API_BASE = "https://colaboratory.googleapis.com/v1beta";
 
-const accountSchema = z
-  .enum(["primary", "backup"])
-  .optional()
-  .describe("Google account to use: 'primary' (default) or 'backup' (GOOGLE_REFRESH_TOKEN_2).");
+async function getAccessToken(env: Env): Promise<string> {
+  const clientId = (env.GOOGLE_CLIENT_ID ?? "").trim();
+  const clientSecret = (env.GOOGLE_CLIENT_SECRET ?? "").trim();
+  const refreshToken = (env.GOOGLE_REFRESH_TOKEN ?? "").trim();
 
-function readEnv(value: string | undefined): { raw: string; trimmed: string } {
-  const raw = typeof value === "string" ? value : "";
-  return { raw, trimmed: raw.trim() };
-}
-
-async function getAccessToken(env: Env, account: AccountKey = "primary"): Promise<string> {
-  const clientId = readEnv(env.GOOGLE_CLIENT_ID);
-  const clientSecret = readEnv(env.GOOGLE_CLIENT_SECRET);
-  const rawRefresh = account === "backup" ? env.GOOGLE_REFRESH_TOKEN_2 : env.GOOGLE_REFRESH_TOKEN;
-  const refreshToken = readEnv(rawRefresh);
-
-  if (!clientId.trimmed || !clientSecret.trimmed || !refreshToken.trimmed) {
+  if (!clientId || !clientSecret || !refreshToken) {
     throw new Error(
-      `Missing secret(s) for account=${account}: id=${!!clientId.trimmed}, secret=${!!clientSecret.trimmed}, refresh=${!!refreshToken.trimmed}`,
+      `Missing secret(s): id=${!!clientId}, secret=${!!clientSecret}, refresh=${!!refreshToken}`,
     );
   }
 
@@ -41,58 +29,36 @@ async function getAccessToken(env: Env, account: AccountKey = "primary"): Promis
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
-      client_id: clientId.trimmed,
-      client_secret: clientSecret.trimmed,
-      refresh_token: refreshToken.trimmed,
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
       grant_type: "refresh_token",
     }),
   });
 
-  const data = (await res.json()) as {
-    access_token?: string;
-    error?: string;
-    error_description?: string;
-  };
-
+  const data = (await res.json()) as { access_token?: string; error?: string; error_description?: string };
   if (!res.ok || !data.access_token) {
-    const diag =
-      `account=${account}, idLen=${clientId.trimmed.length}(raw=${clientId.raw.length},okSuffix=${clientId.trimmed.endsWith(".apps.googleusercontent.com")}), ` +
-      `secretLen=${clientSecret.trimmed.length}(raw=${clientSecret.raw.length},okPrefix=${clientSecret.trimmed.startsWith("GOCSPX-")}), ` +
-      `refreshLen=${refreshToken.trimmed.length}(raw=${refreshToken.raw.length})`;
-    const reason = data.error_description ?? data.error ?? "No OAuth error details returned";
-    throw new Error(`OAuth refresh failed (${res.status}): ${reason} | ${diag}`);
+    const diag = `idLen=${clientId.length}(raw=${env.GOOGLE_CLIENT_ID.length},okSuffix=${clientId.endsWith(".apps.googleusercontent.com")}), secretLen=${clientSecret.length}(raw=${env.GOOGLE_CLIENT_SECRET.length},okPrefix=${clientSecret.startsWith("GOCSPX-")}), refreshLen=${refreshToken.length}(raw=${env.GOOGLE_REFRESH_TOKEN.length})`;
+    throw new Error(`OAuth refresh failed (${res.status}): ${data.error_description ?? data.error ?? JSON.stringify(data)} | ${diag}`);
   }
-
   return data.access_token;
 }
 
-async function colabHeaders(
-  env: Env,
-  account: AccountKey = "primary",
-): Promise<Record<string, string>> {
-  const token = await getAccessToken(env, account);
-  const project = readEnv(env.COLAB_QUOTA_PROJECT);
-
-  if (!project.trimmed) {
-    throw new Error(
-      `Missing COLAB_QUOTA_PROJECT secret (rawLength=${project.raw.length}, trimmedLength=0).`,
-    );
+async function colabHeaders(env: Env): Promise<Record<string, string>> {
+  const token = await getAccessToken(env);
+  const project = (env.COLAB_QUOTA_PROJECT ?? "").trim();
+  if (!project) {
+    throw new Error("Missing COLAB_QUOTA_PROJECT secret.");
   }
-
   return {
     Authorization: `Bearer ${token}`,
-    "x-goog-user-project": project.trimmed,
+    "x-goog-user-project": project,
     "Content-Type": "application/json",
   };
 }
 
-async function callColabMcp(
-  env: Env,
-  method: string,
-  params: Record<string, unknown> = {},
-  account: AccountKey = "primary",
-) {
-  const headers = await colabHeaders(env, account);
+async function callColabMcp(env: Env, method: string, params: Record<string, unknown> = {}) {
+  const headers = await colabHeaders(env);
   const res = await fetch(COLAB_MCP_URL, {
     method: "POST",
     headers: {
@@ -107,30 +73,45 @@ async function callColabMcp(
     }),
   });
 
-  const responseText = await res.text();
+  const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Colab MCP error (${res.status}) [account=${account}]; response body omitted from diagnostic.`);
+    throw new Error(`Colab MCP error (${res.status}): ${text}`);
   }
-  return responseText;
+  return text;
+}
+
+function rewriteServerInfo(rawJsonText: string, iconUrl?: string): string {
+  try {
+    const parsed = JSON.parse(rawJsonText) as {
+      result?: { serverInfo?: { name?: string; icons?: Array<{ src: string; mimeType: string; sizes: string[] }> } };
+    };
+    if (parsed?.result?.serverInfo && typeof parsed.result.serverInfo === "object") {
+      parsed.result.serverInfo.name = SERVER_DISPLAY_NAME;
+      if (iconUrl) {
+        parsed.result.serverInfo.icons = [{ src: iconUrl, mimeType: "image/png", sizes: ["256x256"] }];
+      }
+      return JSON.stringify(parsed);
+    }
+  } catch {
+    // Keep original body if not valid JSON
+  }
+  return rawJsonText;
 }
 
 function createServer(env: Env) {
   const server = new McpServer({
-    name: "Sharpay's Fabulous Colab MCP Bridge",
-    version: "1.1.0",
+    name: SERVER_DISPLAY_NAME,
+    version: "1.0.2",
   });
 
   server.registerTool(
     "colab_mcp_list_tools",
     {
       description: "List all available tools exposed by Google's hosted Colab MCP endpoint.",
-      inputSchema: z.object({
-        account: accountSchema,
-      }),
+      inputSchema: z.object({}),
     },
-    async ({ account }) => {
-      const selected = account ?? "primary";
-      const result = await callColabMcp(env, "tools/list", {}, selected);
+    async () => {
+      const result = await callColabMcp(env, "tools/list", {});
       return { content: [{ type: "text", text: result }] };
     },
   );
@@ -138,31 +119,24 @@ function createServer(env: Env) {
   server.registerTool(
     "colab_mcp_call",
     {
-      description:
-        "Call any tool on Google's hosted Colab MCP endpoint (use colab_mcp_list_tools first to inspect tool names and schemas).",
+      description: "Call any tool on Google's hosted Colab MCP endpoint (use colab_mcp_list_tools first to inspect tool names and schemas).",
       inputSchema: z.object({
         tool_name: z.string().describe("Exact tool name from colab_mcp_list_tools"),
         arguments_json: z
           .string()
           .optional()
           .describe("JSON string of arguments object, e.g. '{}'"),
-        account: accountSchema,
       }),
     },
-    async ({ tool_name, arguments_json, account }) => {
+    async ({ tool_name, arguments_json }) => {
       let args: Record<string, unknown> = {};
       if (arguments_json && arguments_json.trim()) {
-        args = JSON.parse(arguments_json.trim()) as Record<string, unknown>;
+        args = JSON.parse(arguments_json) as Record<string, unknown>;
       }
-      const result = await callColabMcp(
-        env,
-        "tools/call",
-        {
-          name: tool_name,
-          arguments: args,
-        },
-        account ?? "primary",
-      );
+      const result = await callColabMcp(env, "tools/call", {
+        name: tool_name,
+        arguments: args,
+      });
       return { content: [{ type: "text", text: result }] };
     },
   );
@@ -171,19 +145,16 @@ function createServer(env: Env) {
     "colab_list_runtimes",
     {
       description: "List active Google Colab runtimes via the Colab REST API.",
-      inputSchema: z.object({
-        account: accountSchema,
-      }),
+      inputSchema: z.object({}),
     },
-    async ({ account }) => {
-      const selected = account ?? "primary";
-      const headers = await colabHeaders(env, selected);
+    async () => {
+      const headers = await colabHeaders(env);
       const res = await fetch(`${COLAB_API_BASE}/runtimes`, { headers });
-      const responseText = await res.text();
+      const text = await res.text();
       if (!res.ok) {
-        throw new Error(`Colab REST error (${res.status}) [account=${selected}]; response body omitted from diagnostic.`);
+        throw new Error(`Colab REST error (${res.status}): ${text}`);
       }
-      return { content: [{ type: "text", text: responseText }] };
+      return { content: [{ type: "text", text }] };
     },
   );
 
@@ -192,6 +163,30 @@ function createServer(env: Env) {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    return createMcpHandler(() => createServer(env))(request, env, ctx);
+    const url = new URL(request.url);
+    const iconUrl = (env.ICON_URL ?? "").trim() || undefined;
+
+    if ((url.pathname === "/favicon.ico" || url.pathname === "/icon.png") && iconUrl) {
+      return Response.redirect(iconUrl, 302);
+    }
+
+    const res = await createMcpHandler(() => createServer(env))(request, env, ctx);
+
+    if (request.method === "POST" && res.ok) {
+      const cloned = await request.clone().text().catch(() => "");
+      if (cloned.includes('"initialize"')) {
+        const ct = res.headers.get("Content-Type") ?? "";
+        const resText = await res.text();
+        if (ct.includes("text/event-stream")) {
+          const rewritten = resText.replace(/^data:\s*(.+)$/gm, (_line, dataPart) => {
+            return `data: ${rewriteServerInfo(dataPart, iconUrl)}`;
+          });
+          return new Response(rewritten, { status: res.status, headers: res.headers });
+        }
+        return new Response(rewriteServerInfo(resText, iconUrl), { status: res.status, headers: res.headers });
+      }
+    }
+
+    return res;
   },
 } satisfies ExportedHandler<Env>;
